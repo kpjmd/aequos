@@ -13,6 +13,8 @@ import {
   assembleConsultationPayload,
   isResearchStub,
   withPopulatedEquipoiseCards,
+  hasPendingEquipoiseCards,
+  resolveEquipoiseCards,
 } from '@/lib/consultAssembly';
 
 export const runtime = 'nodejs';
@@ -32,6 +34,12 @@ function researchTimeoutMs(): number {
   const raw = process.env.AEQUOS_RESEARCH_TIMEOUT_MS;
   const parsed = raw ? parseInt(raw, 10) : NaN;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 60_000;
+}
+
+function equipoiseHealGraceMs(): number {
+  const raw = process.env.AEQUOS_EQUIPOISE_HEAL_GRACE_MS;
+  const parsed = raw ? parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10 * 60 * 1000;
 }
 
 function toIso(value: any): string | null {
@@ -76,25 +84,49 @@ export async function GET(
   // Terminal states — return cached payload, do NOT hit Railway.
   if (job.status === 'completed') {
     if (job.result_payload) {
+      let payload = job.result_payload;
+
       // If a research-kickoff stub was mistakenly stored as researchData (Railway
       // embeds a pending stub in the consultation response before research finishes),
       // attempt one live fetch to recover the real research result.
-      const rd = job.result_payload?.consultation?.researchData;
+      const rd = payload?.consultation?.researchData;
       if (isResearchStub(rd) && job.consultation_id) {
         try {
           const researchResp = await fetchResearchStatus(job.consultation_id);
           if (researchResp.status === 'complete' && researchResp.research) {
-            const healed = mergeResearchIntoPayload(job.result_payload, researchResp.research, 'complete');
+            const healed = mergeResearchIntoPayload(payload, researchResp.research, 'complete');
             await finalizeContentJob({ jobId, status: 'completed', resultPayload: healed, researchStatus: 'complete' });
             await patchConsultationResearchData(job.consultation_id, researchResp.research)
               .catch(e => console.error(`[v1/consult/${jobId}] stub-heal patch failed:`, e));
-            return NextResponse.json(healed);
+            payload = healed;
           }
         } catch (e) {
           console.error(`[v1/consult/${jobId}] stub-heal research fetch failed:`, e);
         }
       }
-      return NextResponse.json(job.result_payload);
+
+      // Same gap for the equipoise/archetype sweep: it commonly finishes after the job
+      // was already finalized as 'completed', leaving pending card skeletons frozen in
+      // result_payload forever with nothing left to poll them. One live fetch here
+      // recovers the persisted set once the sweep reports complete.
+      if (hasPendingEquipoiseCards(payload) && job.consultation_id) {
+        // resolveEquipoiseCards swallows its own fetch/parse errors and returns
+        // { healed: false } on failure — no outer try/catch needed here.
+        const completedMs = job.completed_at ? new Date(job.completed_at).getTime() : Date.now();
+        const allowClear = Date.now() - completedMs > equipoiseHealGraceMs();
+        const { payload: healedPayload, healed } = await resolveEquipoiseCards(
+          payload,
+          job.consultation_id,
+          { allowClear }
+        );
+        if (healed) {
+          await finalizeContentJob({ jobId, status: 'completed', resultPayload: healedPayload })
+            .catch(e => console.error(`[v1/consult/${jobId}] equipoise-heal finalize failed:`, e));
+          payload = healedPayload;
+        }
+      }
+
+      return NextResponse.json(payload);
     }
     return NextResponse.json({
       jobId,

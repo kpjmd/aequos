@@ -21,28 +21,55 @@ export function isResearchStub(data: any): boolean {
   return data.status === 'pending' || typeof data.pollEndpoint === 'string';
 }
 
-// Best-effort: swap the skeleton equipoise cards in a finalized payload for the
-// persisted set (with populated evidence ledgers) once the backend has them.
-// Falls back to whatever is already on the payload if the populated set isn't
-// ready (count short) or the fetch fails. Mutates and returns the payload.
-export async function withPopulatedEquipoiseCards(payload: any, consultationId: string): Promise<any> {
+// Canonical pending-skeleton check. Mirrors the client-side hasPendingEquipoise() in
+// kpjmd's scripts/generate-consult.js; the backend skeleton (buildEquipoiseCardSkeleton
+// in the agents repo) sets BOTH status:'pending' and pending:true, so accept either.
+export function hasPendingEquipoiseCards(payload: any): boolean {
+  const cards = payload?.consultation?.equipoiseCards;
+  if (!Array.isArray(cards) || cards.length === 0) return false;
+  return cards.some((c: any) => c && (c.status === 'pending' || c.pending === true));
+}
+
+// Shared core for swapping skeleton equipoise cards for the persisted set (with populated
+// evidence ledgers) once the backend's archetype sweep reports complete. No count-match
+// gate: detection can SUPPRESS a decision, so the final count may legitimately be smaller
+// than the skeleton count.
+//
+// `complete: true` comes from an IN-MEMORY sweep-status map on the agents backend
+// (AgentCoordinator.getEquipoiseSweepStatus) — after a process restart, or for any
+// consultation the current instance never tracked, an unknown id reports `complete: true`
+// with zero persisted cards. To avoid that permanently erasing skeletons, a `complete &&
+// zero cards` result is only accepted (cleared to []) when the caller passes
+// `allowClear: true` (i.e. enough time has passed that either reading — legitimately
+// suppressed, or the sweep died — means the skeletons are wrong anyway). Otherwise the
+// payload is returned unchanged and `healed` is false so the caller knows not to persist.
+export async function resolveEquipoiseCards(
+  payload: any,
+  consultationId: string,
+  opts: { allowClear?: boolean } = {}
+): Promise<{ payload: any; healed: boolean }> {
   try {
     const current = payload?.consultation?.equipoiseCards;
     const expected = Array.isArray(current) ? current.length : 0;
-    if (expected === 0) return payload;
+    if (expected === 0) return { payload, healed: false };
     const { cards: populated, complete } = await fetchEquipoiseCards(consultationId);
-    // Only swap in the persisted set once background detection reports complete.
-    // No count-match gate: detection can SUPPRESS a decision, so the final count
-    // may be smaller than the skeleton count. This is a single-shot fetch — if
-    // detection is still running (the common case right after the sync response),
-    // we keep the skeletons and let the client poll finish the job.
-    if (complete) {
-      payload.consultation.equipoiseCards = populated;
-    }
+    if (!complete) return { payload, healed: false };
+    if (populated.length === 0 && !opts.allowClear) return { payload, healed: false };
+    payload.consultation.equipoiseCards = populated;
+    return { payload, healed: true };
   } catch (e) {
-    console.error(`[v1/consult] populate equipoise cards failed for ${consultationId}:`, e);
+    console.error(`[v1/consult] resolve equipoise cards failed for ${consultationId}:`, e);
+    return { payload, healed: false };
   }
-  return payload;
+}
+
+// Best-effort single-shot swap used by the sync-consult and research-polling paths, where
+// the payload is about to be finalized regardless. If detection is still running (the
+// common case right after the sync response), the skeletons are kept — the new self-heal
+// branch in GET /api/v1/consult/[jobId] (see resolveEquipoiseCards above) is what revisits
+// a completed job on a later poll; this helper does not need to.
+export async function withPopulatedEquipoiseCards(payload: any, consultationId: string): Promise<any> {
+  return (await resolveEquipoiseCards(payload, consultationId)).payload;
 }
 
 function buildResearchCaseData(question: string, rawConsultationData: any): any {
